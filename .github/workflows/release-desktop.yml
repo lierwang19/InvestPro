@@ -1,0 +1,242 @@
+name: Build Desktop Installers (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Build frontend dist
+        working-directory: web/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r web/backend/requirements.txt
+          pip install ./pytdx3
+          pip install -r desktop/requirements-desktop.txt
+
+      - name: Resolve application version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = "${{ github.ref_name }}".TrimStart("v", "V")
+          } else {
+            $ver = (Get-Content -Raw -Encoding UTF8 "VERSION").Trim().TrimStart("v", "V")
+          }
+          [System.IO.File]::WriteAllText((Join-Path $PWD "VERSION"), "$ver`n", (New-Object System.Text.UTF8Encoding($false)))
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MIS_APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Resolved APP_VERSION=$ver"
+
+      - name: Package with PyInstaller
+        run: pyinstaller --noconfirm desktop/InvestPro.spec
+
+      - name: Smoke test Windows bundle
+        run: python scripts/tools/smoke_desktop_bundle.py --exe dist/InvestPro/InvestPro.exe
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: iscc "/DMyAppVersion=$env:APP_VERSION" desktop/installer.iss
+
+      - name: Upload Windows Installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: InvestPro-Setup-Windows-x64
+          path: dist/installer/InvestPro-Setup-Windows-x64.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Build frontend dist
+        working-directory: web/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r web/backend/requirements.txt
+          pip install ./pytdx3
+          pip install -r desktop/requirements-desktop.txt
+
+      - name: Resolve application version
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${{ github.ref_name }}"
+          else
+            VER="$(cat VERSION)"
+          fi
+          VER="${VER#v}"
+          VER="${VER#V}"
+          VER="$(echo -n "$VER" | tr -d '[:space:]')"
+          printf '%s\n' "$VER" > VERSION
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "MIS_APP_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "Resolved APP_VERSION=$VER"
+
+      - name: Generate macOS .icns icon
+        run: |
+          mkdir -p desktop/InvestPro.iconset
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz desktop/icon.png --out desktop/InvestPro.iconset/icon_${sz}x${sz}.png
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 desktop/icon.png --out desktop/InvestPro.iconset/icon_${sz}x${sz}@2x.png
+          done
+          iconutil -c icns desktop/InvestPro.iconset -o desktop/icon.icns
+          rm -rf desktop/InvestPro.iconset
+
+      - name: Package with PyInstaller
+        run: pyinstaller --noconfirm desktop/InvestPro.spec
+
+      - name: Smoke test macOS bundle
+        run: python scripts/tools/smoke_desktop_bundle.py --exe dist/InvestPro.app/Contents/MacOS/InvestPro
+
+      - name: Verify macOS architecture & create DMG
+        run: |
+          arch="$(uname -m)"
+          if [ "$arch" != "arm64" ]; then
+            echo "Expected arm64 runner to match InvestPro-macOS-arm64.dmg, got: $arch" >&2
+            exit 1
+          fi
+          mkdir -p dist/dmg_stage dist/installer
+          ditto dist/InvestPro.app dist/dmg_stage/InvestPro.app
+          ln -s /Applications dist/dmg_stage/Applications
+          hdiutil create -volname "InvestPro" -srcfolder dist/dmg_stage -ov -format UDZO dist/installer/InvestPro-macOS-arm64.dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: InvestPro-macOS-arm64
+          path: dist/installer/InvestPro-macOS-arm64.dmg
+
+  release:
+    needs: [build-windows, build-macos]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    runs-on: ubuntu-latest
+    env:
+      CNB_REPO: ds_investpro/InvestPro
+      GITHUB_REPO: lierwang19/InvestPro
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install release script dependency
+        run: pip install --no-cache-dir requests
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Extract current tag release notes & generate latest.json
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/tools/publish_cnb_release.py \
+            --extract-notes \
+            --tag "$TAG_NAME" \
+            --notes-file docs/RELEASE_NOTES.md \
+            --output /tmp/release_body.md
+          python3 scripts/tools/publish_cnb_release.py \
+            --generate-manifest \
+            --tag "$TAG_NAME" \
+            --notes-file /tmp/release_body.md \
+            --artifacts-dir artifacts \
+            --cnb-repo "$CNB_REPO" \
+            --github-repo "$GITHUB_REPO" \
+            --output artifacts/manifest/latest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          body_path: /tmp/release_body.md
+          append_body: false
+          files: |
+            artifacts/**/*
+
+      - name: Mirror repository & publish CNB Release
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "CNB_TOKEN secret is not configured; skipping CNB mirror and release."
+            exit 0
+          fi
+          ASKPASS="$(mktemp)"
+          trap 'rm -f "$ASKPASS"' EXIT
+          cat > "$ASKPASS" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "cnb" ;;
+            *Password*) printf '%s\n' "$CNB_TOKEN" ;;
+            *) printf '\n' ;;
+          esac
+          EOF
+          chmod 700 "$ASKPASS"
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --tags origin || git fetch --depth=50 --tags origin
+          fi
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" \
+            git push "https://cnb.cool/${CNB_REPO}.git" \
+            "HEAD:refs/heads/main" "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}" --force
+          python3 scripts/tools/publish_cnb_release.py \
+            --publish-cnb \
+            --tag "$TAG_NAME" \
+            --name "InvestPro ${TAG_NAME}" \
+            --notes-file /tmp/release_body.md \
+            --artifacts-dir artifacts \
+            --cnb-repo "$CNB_REPO"
