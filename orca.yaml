@@ -1,0 +1,14 @@
+# Orca worktree configuration for myinvestmentsystem (InvestPro)
+setupAgentStartupPolicy: wait-for-setup
+
+worktree:
+  sharedDirectories:
+    - .test-env
+    - web/frontend/node_modules
+
+scripts:
+  setup: |
+    set -euo pipefail
+    if [ ! -d web/frontend/node_modules ] && [ -f web/frontend/package-lock.json ]; then
+      npm ci --prefix web/frontend
+    fi
